@@ -16,27 +16,40 @@ function getCheckAttempts(config) {
   return config.check?.attempts || DEFAULT_CHECK_ATTEMPTS;
 }
 
+const DEFAULT_RETRY_WAIT_MS = 10000;
+const MAX_RETRY_WAIT_MS = 60000;
+
 function getRetryWaitMs(config) {
-  return config.check?.retryWaitMs ?? 2000;
+  return config.check?.retryWaitMs ?? DEFAULT_RETRY_WAIT_MS;
 }
 
-function wait(ms) {
-  return ms <= 0
-    ? Promise.resolve()
-    : new Promise((resolve) => setTimeout(resolve, ms));
+// Exponential backoff: base, 2x base, 4x base ... capped at MAX_RETRY_WAIT_MS.
+function retryDelayMs(baseMs, attempt) {
+  return Math.min(baseMs * 2 ** (attempt - 1), MAX_RETRY_WAIT_MS);
 }
 
-function appendUniqueEntries(target, entries, seenIds) {
-  let added = 0;
-  for (const entry of entries) {
-    if (seenIds.has(entry.id)) {
-      continue;
-    }
-    seenIds.add(entry.id);
-    target.push(entry);
-    added += 1;
+function abortReason(signal) {
+  return signal.reason ?? new Error("Check aborted.");
+}
+
+function wait(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(abortReason(signal));
   }
-  return added;
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timeoutId);
+      reject(abortReason(signal));
+    };
+    const timeoutId = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function minutesAt(now) {
@@ -62,29 +75,46 @@ function formatStatusLine(statuses) {
     .join(", ");
 }
 
-async function collectImageAttendanceWithRetries(config, now, mode, trigger) {
+async function collectImageAttendanceWithRetries(
+  config,
+  now,
+  mode,
+  trigger,
+  { signal } = {},
+) {
   const attempts = getCheckAttempts(config);
   const retryWaitMs = getRetryWaitMs(config);
-  const entries = [];
-  const seenIds = new Set();
   const attemptsLog = [];
   let scannedMessages = 0;
   let successfulAttempts = 0;
   let evaluation = null;
+  const entriesById = new Map();
   let lastError = null;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (signal?.aborted) {
+      throw abortReason(signal);
+    }
+
     try {
       const messages = await fetchChatMessages(config, {
         oldestRequiredAt: attendanceScanStart(now),
         requireUploadedImage: true,
+        ...(signal ? { signal } : {}),
       });
       const parsed = parseImageAttendanceEntries(messages, {
         targetDate: now,
         timezone: config.timezone,
         watchUsers: config.watchUsers,
       });
-      const addedEntries = appendUniqueEntries(entries, parsed.entries, seenIds);
+      const countBefore = entriesById.size;
+      for (const entry of parsed.entries) {
+        entriesById.set(entry.id, entry);
+      }
+      const addedEntries = entriesById.size - countBefore;
+      const entries = [...entriesById.values()].sort((left, right) =>
+        left.sentAt.localeCompare(right.sentAt),
+      );
       scannedMessages += parsed.scannedMessages;
       successfulAttempts += 1;
 
@@ -117,15 +147,11 @@ async function collectImageAttendanceWithRetries(config, now, mode, trigger) {
       console.log(
         `[${now.format("YYYY-MM-DD")}] trigger=${trigger} mode=${mode} attempt=${attempt}/${attempts} scanned=${parsed.scannedMessages} matchedImages=${parsed.entries.length} added=${addedEntries} unresolved=${unresolvedUsers.length}`,
       );
-
-      const isComplete =
-        mode === "checkin"
-          ? unresolvedUsers.length === 0
-          : evaluation.activeUsers.length > 0 && unresolvedUsers.length === 0;
-      if (isComplete) {
-        break;
-      }
+      if (unresolvedUsers.length === 0) break;
     } catch (error) {
+      if (signal?.aborted) {
+        throw abortReason(signal);
+      }
       lastError = error;
       attemptsLog.push({ attempt, error });
       console.warn(
@@ -134,7 +160,7 @@ async function collectImageAttendanceWithRetries(config, now, mode, trigger) {
     }
 
     if (attempt < attempts) {
-      await wait(retryWaitMs);
+      await wait(retryDelayMs(retryWaitMs, attempt), signal);
     }
   }
 
@@ -144,7 +170,7 @@ async function collectImageAttendanceWithRetries(config, now, mode, trigger) {
 
   return {
     parsed: {
-      entries: entries.sort((left, right) =>
+      entries: [...entriesById.values()].sort((left, right) =>
         left.sentAt.localeCompare(right.sentAt),
       ),
       scannedMessages,
@@ -167,7 +193,7 @@ async function safeSendErrorAlert(config, stage, error) {
   }
 }
 
-async function runCheck(config, trigger = "manual") {
+async function runCheck(config, trigger = "manual", { signal } = {}) {
   const now = dayjs().tz(config.timezone);
   const targetDateLabel = now.format("YYYY-MM-DD");
   try {
@@ -176,6 +202,7 @@ async function runCheck(config, trigger = "manual") {
       now,
       "checkout",
       trigger,
+      { signal },
     );
     if (evaluation.alertUsers.length > 0) {
       await sendTelegramMessage(
@@ -193,12 +220,15 @@ async function runCheck(config, trigger = "manual") {
     );
     return { now, parsed, evaluation };
   } catch (error) {
-    await safeSendErrorAlert(config, "run_check", error);
+    // An aborted run is reported by the scheduler; avoid a duplicate alert.
+    if (!signal?.aborted) {
+      await safeSendErrorAlert(config, "run_check", error);
+    }
     throw error;
   }
 }
 
-async function runCheckInCheck(config, trigger = "manual") {
+async function runCheckInCheck(config, trigger = "manual", { signal } = {}) {
   const now = dayjs().tz(config.timezone);
   const targetDateLabel = now.format("YYYY-MM-DD");
   try {
@@ -207,6 +237,7 @@ async function runCheckInCheck(config, trigger = "manual") {
       now,
       "checkin",
       trigger,
+      { signal },
     );
     if (evaluation.alertUsers.length > 0) {
       await sendTelegramMessage(
@@ -224,7 +255,10 @@ async function runCheckInCheck(config, trigger = "manual") {
     );
     return { now, parsed, evaluation };
   } catch (error) {
-    await safeSendErrorAlert(config, "run_check_in", error);
+    // An aborted run is reported by the scheduler; avoid a duplicate alert.
+    if (!signal?.aborted) {
+      await safeSendErrorAlert(config, "run_check_in", error);
+    }
     throw error;
   }
 }

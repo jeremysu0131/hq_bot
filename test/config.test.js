@@ -63,4 +63,16 @@ describe("loadConfig", () => {
     process.env.CHAT_SCROLL_LOAD_TIMEOUT_MS = "7500";
     expect(loadConfig("check").chat.scrollLoadTimeoutMs).toBe(7500);
   });
+
+  test("configures the attachment hydration timeout independently", () => {
+    process.env = {
+      GOOGLE_CHAT_URL: "https://chat.google.com/example",
+      WATCH_USERS: "jeremy.j@spookyy.com",
+    };
+
+    expect(loadConfig("check").chat.attachmentLoadTimeoutMs).toBe(60000);
+
+    process.env.CHAT_ATTACHMENT_LOAD_TIMEOUT_MS = "12500";
+    expect(loadConfig("check").chat.attachmentLoadTimeoutMs).toBe(12500);
+  });
 });

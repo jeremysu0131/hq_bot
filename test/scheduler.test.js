@@ -56,14 +56,26 @@ describe("startScheduler", () => {
     jest.restoreAllMocks();
   });
 
-  test("releases scheduler lock after a stuck check times out", async () => {
-    runCheckInCheck.mockReturnValue(new Promise(() => {}));
+  test("aborts a timed-out check and releases the lock once it stops", async () => {
+    let receivedSignal;
+    runCheckInCheck.mockImplementation(
+      (_config, _trigger, { signal }) =>
+        new Promise((_resolve, reject) => {
+          receivedSignal = signal;
+          signal.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
     runCheck.mockResolvedValue({ ok: true });
 
     const tasks = startScheduler(buildConfig());
 
     const stuckRun = tasks[0].callback();
     await flushPromises();
+    expect(runCheckInCheck).toHaveBeenCalledWith(
+      expect.any(Object),
+      "scheduler",
+      { signal: expect.any(AbortSignal) },
+    );
 
     await tasks[2].callback();
     expect(runCheck).not.toHaveBeenCalled();
@@ -71,16 +83,43 @@ describe("startScheduler", () => {
       "Skip check-out tick: previous check is still running.",
     );
 
-    jest.advanceTimersByTime(1000);
+    await jest.advanceTimersByTimeAsync(1000);
     await stuckRun;
+
+    expect(receivedSignal.aborted).toBe(true);
+    expect(receivedSignal.reason.code).toBe("CHECK_TIMEOUT");
 
     await tasks[2].callback();
 
     expect(runCheck).toHaveBeenCalledTimes(1);
     expect(console.error).toHaveBeenCalledWith(
       "Scheduled check-in check failed:",
-      "Scheduled check-in check exceeded 1000ms and released the scheduler lock.",
+      "Scheduled check-in check exceeded 1000ms and was aborted.",
     );
+    expect(safeSendErrorAlert).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps the lock during the abort grace period for a check that ignores abort", async () => {
+    runCheckInCheck.mockReturnValue(new Promise(() => {}));
+    runCheck.mockResolvedValue({ ok: true });
+
+    const tasks = startScheduler(buildConfig());
+
+    const stuckRun = tasks[0].callback();
+    await jest.advanceTimersByTimeAsync(1000);
+
+    await tasks[2].callback();
+    expect(runCheck).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(30000);
+    await stuckRun;
+
+    expect(console.warn).toHaveBeenCalledWith(
+      "Scheduled check-in check did not stop within 30000ms after abort; releasing the scheduler lock.",
+    );
+
+    await tasks[2].callback();
+    expect(runCheck).toHaveBeenCalledTimes(1);
     expect(safeSendErrorAlert).toHaveBeenCalledTimes(1);
   });
 

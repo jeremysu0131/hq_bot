@@ -239,13 +239,9 @@ async function ensureChatIsReady(page, config, options = {}) {
     timeout: config.chat.loadTimeoutMs,
   });
 
-  await page
-    .waitForLoadState("networkidle", {
-      timeout: config.chat.loadTimeoutMs,
-    })
-    .catch(() => {});
+  let pageState = await waitForChatOrLogin(page, config.chat.loadTimeoutMs);
 
-  if (page.url().includes("accounts.google.com")) {
+  if (pageState === "login") {
     if (!allowAutoLogin || !config.auth.autoLoginEnabled) {
       throw new AppError(
         "LOGIN_REQUIRED",
@@ -260,13 +256,9 @@ async function ensureChatIsReady(page, config, options = {}) {
       timeout: config.chat.loadTimeoutMs,
     });
 
-    await page
-      .waitForLoadState("networkidle", {
-        timeout: config.chat.loadTimeoutMs,
-      })
-      .catch(() => {});
+    pageState = await waitForChatOrLogin(page, config.chat.loadTimeoutMs);
 
-    if (page.url().includes("accounts.google.com")) {
+    if (pageState === "login") {
       throw new AppError(
         "LOGIN_FAILED",
         "Login succeeded but could not enter target Google Chat room.",
@@ -278,9 +270,78 @@ async function ensureChatIsReady(page, config, options = {}) {
     }
   }
 
-  await page.waitForSelector("[role='main']", {
-    timeout: config.chat.loadTimeoutMs,
-  });
+  if (pageState === "timeout" && !(await isChatReady(page).catch(() => false))) {
+    throw chatReadyTimeoutError(config.chat.loadTimeoutMs);
+  }
+}
+
+// Waits until the page either shows the chat message list or lands on Google
+// sign-in. Google Chat keeps long-lived connections open, so waiting for
+// "networkidle" here would almost always burn the whole timeout.
+async function waitForChatOrLogin(page, timeoutMs) {
+  let settled = true;
+  try {
+    await page.waitForFunction(
+      () =>
+        location.hostname.includes("accounts.google.com") ||
+        Boolean(
+          document.querySelector("[role='main']") &&
+            document.querySelector("[role='group'][data-id]"),
+        ),
+      undefined,
+      { timeout: timeoutMs },
+    );
+  } catch (error) {
+    if (error?.name !== "TimeoutError") {
+      throw error;
+    }
+    settled = false;
+  }
+
+  if (page.url().includes("accounts.google.com")) {
+    return "login";
+  }
+  return settled ? "ready" : "timeout";
+}
+
+function chatReadyTimeoutError(timeoutMs, cause) {
+  return new AppError(
+    "CHAT_READY_TIMEOUT",
+    `Google Chat message list was not ready within ${timeoutMs}ms.`,
+    cause,
+  );
+}
+
+async function isChatReady(page) {
+  return page.evaluate(() =>
+    Boolean(
+      document.querySelector("[role='main']") &&
+        document.querySelector("[role='group'][data-id]"),
+    ),
+  );
+}
+
+async function waitForChatReady(page, timeoutMs) {
+  try {
+    await page.waitForFunction(
+      () =>
+        Boolean(
+          document.querySelector("[role='main']") &&
+            document.querySelector("[role='group'][data-id]"),
+        ),
+      undefined,
+      { timeout: timeoutMs },
+    );
+    return;
+  } catch (error) {
+    // The DOM can become ready at the exact timeout boundary. Verify once more
+    // before classifying the page as unavailable.
+    if (await isChatReady(page).catch(() => false)) {
+      return;
+    }
+
+    throw chatReadyTimeoutError(timeoutMs, error);
+  }
 }
 
 async function readVisibleMessageSnapshot(page) {
@@ -568,6 +629,51 @@ async function waitForOlderMessageBatch(page, previous, timeoutMs) {
   }
 }
 
+async function waitForUploadedImage(page, timeoutMs) {
+  try {
+    await page.waitForFunction(
+      () => {
+        function isUploadedImage(image) {
+          const attachmentContainer = image.closest(
+            "[data-attachment-id], [data-attachment-type], [aria-label*='attachment' i], [aria-label*='附件']",
+          );
+          const excluded = image.closest(
+            "[data-emoji], [data-reaction], [aria-label*='profile' i], [aria-label*='個人資料'], [aria-label*='sticker' i], [aria-label*='貼圖']",
+          );
+          const profileLink = image.closest("[data-hovercard-id]");
+          if (excluded || (profileLink && !attachmentContainer)) {
+            return false;
+          }
+
+          const descriptor = [
+            image.getAttribute("alt"),
+            image.getAttribute("aria-label"),
+            image.getAttribute("data-tooltip"),
+            image.getAttribute("src"),
+          ]
+            .filter(Boolean)
+            .join(" ");
+
+          return Boolean(
+            attachmentContainer ||
+              /(?:^|\b)(image|photo)(?:\b|$)|圖片|相片/i.test(descriptor) ||
+              /chat_attachment|chat\.googleusercontent\.com/i.test(descriptor),
+          );
+        }
+
+        return Array.from(
+          document.querySelectorAll("[role='group'][data-id] img"),
+        ).some(isUploadedImage);
+      },
+      undefined,
+      { timeout: timeoutMs },
+    );
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
 function validateCollectedMessages(
   { messages, containerCount, mainTextLength },
   options = {},
@@ -635,10 +741,58 @@ async function collectChatMessages(page, config, options = {}) {
       (oldestTimestamp !== null && oldestTimestamp <= oldestRequiredTimestamp);
 
     if (reachedBoundary) {
-      const completeMessages = validateCollectedMessages(
-        { messages, containerCount, mainTextLength },
-        { requireUploadedImage: options.requireUploadedImage },
-      );
+      let completeMessages = validateCollectedMessages({
+        messages,
+        containerCount,
+        mainTextLength,
+      });
+
+      if (
+        options.requireUploadedImage &&
+        !completeMessages.some((message) => message.hasUploadedImage)
+      ) {
+        const attachmentTimeoutMs =
+          config.chat.attachmentLoadTimeoutMs ??
+          config.chat.scrollLoadTimeoutMs ??
+          60000;
+        const scrollResult = await scrollTowardOlderMessages(page);
+
+        console.warn(
+          `Google Chat attachment recovery: messages=${completeMessages.length} action=scroll-and-wait timeoutMs=${attachmentTimeoutMs}`,
+        );
+
+        const attachmentLoaded = await waitForUploadedImage(
+          page,
+          attachmentTimeoutMs,
+        );
+        if (attachmentLoaded) {
+          await page.waitForTimeout(config.chat.scrollWaitMs || 0);
+          const hydratedSnapshot = await readVisibleMessageSnapshot(page);
+          containerCount = Math.max(
+            containerCount,
+            hydratedSnapshot.containerCount,
+          );
+          mainTextLength = Math.max(
+            mainTextLength,
+            hydratedSnapshot.mainTextLength || 0,
+          );
+          mergeMessageSnapshots(messagesById, hydratedSnapshot);
+          completeMessages = validateCollectedMessages(
+            {
+              messages: Array.from(messagesById.values()),
+              containerCount,
+              mainTextLength,
+            },
+            { requireUploadedImage: true },
+          );
+        } else {
+          throw new AppError(
+            "CHAT_ATTACHMENT_LOAD_INCOMPLETE",
+            `Google Chat loaded ${completeMessages.length} messages but no image attachments appeared within ${attachmentTimeoutMs}ms after scroll recovery${scrollResult ? "" : " (scroll container unavailable)"}.`,
+          );
+        }
+      }
+
       console.log(
         `Google Chat scan complete: reason=boundary rounds=${round + 1} messages=${completeMessages.length} oldest=${oldestTimestamp === null ? "unknown" : new Date(oldestTimestamp).toISOString()} required=${oldestRequiredTimestamp === null ? "none" : new Date(oldestRequiredTimestamp).toISOString()}`,
       );
@@ -681,23 +835,83 @@ async function collectChatMessages(page, config, options = {}) {
   );
 }
 
+function abortReason(signal) {
+  return signal.reason ?? new AppError("CHECK_ABORTED", "Check aborted.");
+}
+
 async function fetchChatMessages(config, options = {}) {
+  const { signal } = options;
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
+
   const hasSession = fs.existsSync(config.sessionPath);
   const { browser, context } = await launchBrowserContext(config, {
     ignoreStoredSession: !hasSession,
     allowMissingSession: config.auth.autoLoginEnabled,
   });
 
+  // Closing the browser makes every pending Playwright call reject right away,
+  // which is the only way to interrupt a stuck goto/waitForFunction.
+  const onAbort = () => {
+    browser.close().catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
   try {
-    const page = await context.newPage();
+    if (signal?.aborted) {
+      throw abortReason(signal);
+    }
+    return await scanChatMessages(context, config, options);
+  } catch (error) {
+    if (signal?.aborted) {
+      throw abortReason(signal);
+    }
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+}
+
+async function scanChatMessages(context, config, options) {
+  const page = await context.newPage();
+  try {
     await ensureChatIsReady(page, config, {
       allowAutoLogin: true,
       saveSessionAfterLogin: true,
     });
+  } catch (error) {
+    if (error.code !== "CHAT_READY_TIMEOUT") {
+      throw error;
+    }
+
+    console.warn(
+      "Google Chat readiness recovery: action=reload-and-wait attempt=1/1",
+    );
+    await page.reload({
+      waitUntil: "domcontentloaded",
+      timeout: config.chat.loadTimeoutMs,
+    });
+    await waitForChatReady(page, config.chat.loadTimeoutMs);
+  }
+  try {
     return await collectChatMessages(page, config, options);
-  } finally {
-    await context.close();
-    await browser.close();
+  } catch (error) {
+    if (error.code !== "CHAT_ATTACHMENT_LOAD_INCOMPLETE") {
+      throw error;
+    }
+
+    console.warn(
+      "Google Chat attachment recovery: action=reload-and-rescan attempt=1/1",
+    );
+    await page.reload({
+      waitUntil: "domcontentloaded",
+      timeout: config.chat.loadTimeoutMs,
+    });
+    await waitForChatReady(page, config.chat.loadTimeoutMs);
+    return await collectChatMessages(page, config, options);
   }
 }
 
@@ -713,5 +927,7 @@ module.exports = {
   readVisibleMessageSnapshot,
   scrollTowardOlderMessages,
   waitForOlderMessageBatch,
+  waitForChatReady,
+  waitForUploadedImage,
   ensureChatIsReady,
 };

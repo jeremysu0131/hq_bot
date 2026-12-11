@@ -292,6 +292,15 @@ function loadConfig(mode) {
           max: 180000,
         },
       ),
+      attachmentLoadTimeoutMs: parseInteger(
+        "CHAT_ATTACHMENT_LOAD_TIMEOUT_MS",
+        process.env.CHAT_ATTACHMENT_LOAD_TIMEOUT_MS,
+        60000,
+        {
+          min: 500,
+          max: 180000,
+        },
+      ),
     },
     check: {
       attempts: parseInteger("CHECK_ATTEMPTS", process.env.CHECK_ATTEMPTS, 3, {
@@ -301,7 +310,7 @@ function loadConfig(mode) {
       retryWaitMs: parseInteger(
         "CHECK_RETRY_WAIT_MS",
         process.env.CHECK_RETRY_WAIT_MS,
-        2000,
+        10000,
         {
           min: 0,
           max: 60000,

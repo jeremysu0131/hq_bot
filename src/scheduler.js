@@ -7,9 +7,26 @@ const {
 const { AppError } = require("./errors");
 
 const DEFAULT_RUN_TIMEOUT_MS = 10 * 60 * 1000;
+// After aborting a timed-out check, wait this long for it to close the browser
+// before releasing the lock anyway.
+const ABORT_GRACE_MS = 30 * 1000;
 
 function getRunTimeoutMs(config) {
   return config.check?.runTimeoutMs || DEFAULT_RUN_TIMEOUT_MS;
+}
+
+function waitForSettle(promise, timeoutMs) {
+  let timeoutId;
+  const settled = promise.then(
+    () => true,
+    () => true,
+  );
+  const timedOut = new Promise((resolve) => {
+    timeoutId = setTimeout(() => resolve(false), timeoutMs);
+  });
+  return Promise.race([settled, timedOut]).finally(() => {
+    clearTimeout(timeoutId);
+  });
 }
 
 function withTimeout(promise, timeoutMs, buildError) {
@@ -40,20 +57,31 @@ function startScheduler(config) {
     const runId = nextRunId;
     runningRunId = runId;
     const timeoutMs = getRunTimeoutMs(config);
+    const controller = new AbortController();
+    const checkPromise = Promise.resolve().then(() =>
+      checkFn(config, "scheduler", { signal: controller.signal }),
+    );
 
     try {
-      await withTimeout(
-        checkFn(config, "scheduler"),
-        timeoutMs,
-        () =>
-          new AppError(
-            "CHECK_TIMEOUT",
-            `Scheduled ${name} check exceeded ${timeoutMs}ms and released the scheduler lock.`,
-          ),
-      );
+      await withTimeout(checkPromise, timeoutMs, () => {
+        const timeoutError = new AppError(
+          "CHECK_TIMEOUT",
+          `Scheduled ${name} check exceeded ${timeoutMs}ms and was aborted.`,
+        );
+        controller.abort(timeoutError);
+        return timeoutError;
+      });
     } catch (error) {
       console.error(`Scheduled ${name} check failed:`, error.message);
       if (error.code === "CHECK_TIMEOUT") {
+        // Keep the lock until the aborted check has closed its browser, so the
+        // next tick does not start a second browser alongside it.
+        const settled = await waitForSettle(checkPromise, ABORT_GRACE_MS);
+        if (!settled) {
+          console.warn(
+            `Scheduled ${name} check did not stop within ${ABORT_GRACE_MS}ms after abort; releasing the scheduler lock.`,
+          );
+        }
         await safeSendErrorAlert(config, `scheduled_${name}`, error);
       }
     } finally {
